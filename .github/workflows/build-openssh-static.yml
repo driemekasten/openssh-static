@@ -1,0 +1,103 @@
+name: build-openssh-static
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      openssh_tag:
+        description: "Specific openssh-portable tag (empty = latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.openssh_tag }}
+        run: |
+          tag="$IN_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(git ls-remote --tags --refs https://github.com/openssh/openssh-portable \
+              | sed 's|.*refs/tags/||' \
+              | grep -E '^V_[0-9]+_[0-9]+_P[0-9]+$' \
+              | sort -V | tail -1)
+          fi
+          [ -n "$tag" ] || { echo "No tag found"; exit 1; }
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+          else
+            build=true
+          fi
+          echo "Latest tag: $tag, build needed: $build"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        env:
+          OPENSSH_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          docker buildx build \
+            --build-arg OPENSSH_TAG="$OPENSSH_TAG" \
+            --output type=local,dest=out .
+
+      - name: Package
+        env:
+          OPENSSH_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          name="openssh-static-${OPENSSH_TAG}-${{ matrix.arch }}.tar.gz"
+          tar -C out -czf "$name" .
+          sha256sum "$name" > "$name.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openssh-static-${{ matrix.arch }}
+          path: |
+            openssh-static-*.tar.gz
+            openssh-static-*.tar.gz.sha256
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENSSH_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          gh release create "$OPENSSH_TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "OpenSSH $OPENSSH_TAG (static, musl)" \
+            --notes "Statically linked binaries (ssh, scp, sftp, ssh-keygen, ssh-keyscan) built from openssh-portable $OPENSSH_TAG for x86_64 and aarch64."
